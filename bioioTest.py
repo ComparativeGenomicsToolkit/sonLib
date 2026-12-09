@@ -11,6 +11,7 @@ import sys
 import random
 import math
 import io
+import gzip
 
 from sonLib.bioio import getTempFile
 from sonLib.bioio import getTempDirectory
@@ -198,6 +199,41 @@ class TestCase(unittest.TestCase):
                 fastaWrite(outFh, name, seq)
             outFh.close()
             fileHandle.close()
+
+    def testFastaReadGzipC(self):
+        """The C reader takes a gzipped fasta, in one gzip stream or in several one after another (as bgzip
+        writes), and reads the same sequences from it as from the plain file.  A truncated one is an error.
+        """
+        plainFile, gzFile, outFile, gzOutFile = [getTempFile() for i in range(4)]
+        self.tempFiles += [plainFile, gzFile, outFile, gzOutFile]
+        for test in range(0, self.testNo):
+            l = [ getRandomSequence() for i in range(random.choice(range(10))) ]
+            # and one that takes several blocks of input and of output
+            l.append(('long', ''.join(random.choices('ACGTN', k=300000))))
+            with open(plainFile, 'w') as fileHandle:
+                for name, seq in l:
+                    fastaWrite(fileHandle, name, seq)
+            with open(plainFile, 'rb') as fileHandle:
+                data = fileHandle.read()
+            system("sonLib_fastaCTest %s %s" % (plainFile, outFile))
+            with open(outFile) as fileHandle:
+                expected = fileHandle.read()
+
+            # one stream, then many cut at random points, ending with an empty one as bgzip's files do
+            cuts = sorted(random.sample(range(1, len(data)), 20))
+            pieces = [data[i:j] for i, j in zip([0] + cuts, cuts + [len(data)])] + [b'']
+            for streams in [[data], pieces]:
+                with open(gzFile, 'wb') as fileHandle:
+                    for stream in streams:
+                        fileHandle.write(gzip.compress(stream))
+                system("sonLib_fastaCTest %s %s" % (gzFile, gzOutFile))
+                with open(gzOutFile) as fileHandle:
+                    self.assertEqual(fileHandle.read(), expected)
+
+            with open(gzFile, 'wb') as fileHandle:
+                fileHandle.write(gzip.compress(data)[:-100])
+            with self.assertRaises(RuntimeError):
+                system("sonLib_fastaCTest %s %s" % (gzFile, gzOutFile))
 
     #########################################################
     #########################################################
