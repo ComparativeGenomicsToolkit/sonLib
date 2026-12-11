@@ -50,6 +50,9 @@ stList *fastaDecodeHeader(const char *fastaHeader);
 
 char *fastaEncodeHeader(stList *attributes);
 
+/*
+ * The fasta readers take a file that is gzipped (bgzipped included) as well as a plain one.
+ */
 void fastaRead(FILE *fastaFile, struct List *seqs, struct List *seqLengths, struct List *fastaNames);
 
 void fastaReadToFunction(FILE *fastaFile, void *destination, void (*addSeq)(void *destination, const char *name, const char *seq, int64_t length));

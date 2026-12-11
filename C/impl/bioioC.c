@@ -8,6 +8,7 @@
 #include <string.h>
 #include <assert.h>
 #include <float.h>
+#include <zlib.h>
 
 #include "fastCMaths.h"
 #include "commonC.h"
@@ -152,6 +153,92 @@ char *addSeqToList(char *seq, int64_t *length, int64_t *maxLength, char *fastaNa
     return seq;
 }
 
+#define FASTA_BLOCK_SIZE (1 << 16)
+
+/*
+ * The bytes of a fasta file a block at a time, inflated if the file is gzipped: one gzip stream, or
+ * several one after another, as bgzip writes and as concatenating gzipped files makes.
+ */
+typedef struct _fastaBlockReader {
+    FILE *file;
+    bool gzipped;
+    bool firstBlockPending; // in holds the file's first block, read to see if it is gzipped
+    size_t firstBlockLength;
+    bool streamEnded; // the last gzip stream inflated has ended, so any more input starts another
+    z_stream stream;
+    unsigned char in[FASTA_BLOCK_SIZE];
+    unsigned char out[FASTA_BLOCK_SIZE];
+} FastaBlockReader;
+
+static FastaBlockReader *fastaBlockReader_construct(FILE *file) {
+    FastaBlockReader *reader = st_calloc(1, sizeof(FastaBlockReader));
+    reader->file = file;
+    reader->firstBlockLength = fread(reader->in, 1, FASTA_BLOCK_SIZE, file);
+    reader->firstBlockPending = true;
+    reader->gzipped = reader->firstBlockLength >= 2 && reader->in[0] == 0x1f && reader->in[1] == 0x8b;
+    if (reader->gzipped) {
+        if (inflateInit2(&reader->stream, 16 + MAX_WBITS) != Z_OK) { // 16: a gzip header and trailer
+            st_errAbort("Unable to start reading the gzipped fasta input: %s\n", reader->stream.msg ? reader->stream.msg : "zlib error");
+        }
+        reader->stream.next_in = reader->in;
+        reader->stream.avail_in = reader->firstBlockLength;
+        reader->firstBlockPending = false;
+    }
+    return reader;
+}
+
+static void fastaBlockReader_destruct(FastaBlockReader *reader) {
+    if (reader->gzipped) {
+        inflateEnd(&reader->stream);
+    }
+    free(reader);
+}
+
+static size_t fastaBlockReader_read(FastaBlockReader *reader, unsigned char **block) {
+    /*
+     * Points block at the next bytes of the file, uncompressed, and returns how many there are: 0 at the
+     * end of the file.
+     */
+    if (!reader->gzipped) {
+        *block = reader->in;
+        if (reader->firstBlockPending) {
+            reader->firstBlockPending = false;
+            return reader->firstBlockLength;
+        }
+        return fread(reader->in, 1, FASTA_BLOCK_SIZE, reader->file);
+    }
+    reader->stream.next_out = reader->out;
+    reader->stream.avail_out = FASTA_BLOCK_SIZE;
+    while (reader->stream.avail_out == FASTA_BLOCK_SIZE) { // until some bytes come out
+        if (reader->stream.avail_in == 0) {
+            size_t n = fread(reader->in, 1, FASTA_BLOCK_SIZE, reader->file);
+            if (n == 0) {
+                if (ferror(reader->file)) {
+                    st_errAbort("Error reading the gzipped fasta input\n");
+                }
+                if (!reader->streamEnded) {
+                    st_errAbort("The gzipped fasta input ends part way through: it is truncated\n");
+                }
+                break;
+            }
+            reader->stream.next_in = reader->in;
+            reader->stream.avail_in = n;
+        }
+        if (reader->streamEnded) { // another gzip stream follows the one that ended
+            inflateReset(&reader->stream);
+            reader->streamEnded = false;
+        }
+        int ret = inflate(&reader->stream, Z_NO_FLUSH);
+        if (ret == Z_STREAM_END) {
+            reader->streamEnded = true;
+        } else if (ret != Z_OK) {
+            st_errAbort("Error inflating the gzipped fasta input: %s\n", reader->stream.msg ? reader->stream.msg : "zlib error");
+        }
+    }
+    *block = reader->out;
+    return FASTA_BLOCK_SIZE - reader->stream.avail_out;
+}
+
 void fastaReadToFunction(FILE *fastaFile, void *destination, void (*addSeq)(void *destination, const char *name, const char *seq, int64_t length)) {
     /*
      * Reads the sequences one after another, handing each to addSeq. Anything before the first '>' is
@@ -159,6 +246,9 @@ void fastaReadToFunction(FILE *fastaFile, void *destination, void (*addSeq)(void
      * dropped while any other character must be a letter or '-'. A sequence is delivered at the next '>'
      * or at the end of the file, including one that is empty or whose header was cut short by the end
      * of the file.
+     *
+     * The file may be gzipped, bgzipped included: it is inflated as it is read, which is told by its first
+     * two bytes, so a pipe or stdin works as well as a file.
      *
      * The file is read a block at a time and each run of sequence characters within a block is
      * appended in one go: character-at-a-time getc and append calls made this the largest single cost
@@ -169,13 +259,14 @@ void fastaReadToFunction(FILE *fastaFile, void *destination, void (*addSeq)(void
     int64_t seqLength = 0; //capacity of seq
     char cA[STRING_ARRAY_SIZE];
     int64_t l = 0; //length of the header being read
-    unsigned char buffer[1 << 16];
+    FastaBlockReader *reader = fastaBlockReader_construct(fastaFile);
+    unsigned char *buffer = NULL;
     size_t n = 0, i = 0;
     enum { beforeFirstHeader, inHeader, inSequence } state = beforeFirstHeader;
 
     while (1) {
         if (i == n) {
-            n = fread(buffer, 1, sizeof(buffer), fastaFile);
+            n = fastaBlockReader_read(reader, &buffer);
             i = 0;
             if (n == 0) {
                 break;
@@ -233,6 +324,7 @@ void fastaReadToFunction(FILE *fastaFile, void *destination, void (*addSeq)(void
     if (seq != NULL) {
         free(seq);
     }
+    fastaBlockReader_destruct(reader);
 }
 
 // for programmer clarity when using fastaRead(_functoin)
